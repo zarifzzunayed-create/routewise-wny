@@ -1,394 +1,371 @@
-"""Route Planner page: plan and run a delivery route with up to 10 stops.
+"""Route Planner page: the driver's main screen.
 
-How this file is organized:
-  1. Setup      - shared services and session state (see routewise/ui_services.py)
-  2. Callbacks  - functions that run when the driver clicks a button
-  3. Layout     - what is drawn on the page
+Two states (see routewise/route_session.py):
+  Planning    1 Set start · 2 Add stops · 3 Optimize · 4 Start deliveries
+  Delivering  next stop with Navigate and Mark delivered, progress, remaining stops
+
+This file only arranges the screen and connects buttons to route operations.
+Route logic: routewise/route_session.py, planning.py, delivery.py.
+Reusable pieces: routewise/ui/components.py and routewise/ui/stop_list.py.
 """
 from __future__ import annotations
 
-import math
+import html
 
 import streamlit as st
 
-from routewise import stops as stop_ops
+from routewise.delivery import leg_into, summarize
 from routewise.formatting import format_duration, format_miles
-from routewise.geocoding import GeocodingError
 from routewise.map_view import build_map
-from routewise.models import MAX_STOPS, PRIORITIES, PRIORITY_RANK, Location, Stop
+from routewise.models import MAX_STOPS
 from routewise.navigation import apple_maps_link, google_maps_link, google_maps_route_link, waze_link
-from routewise.optimizer import has_drivable_order, optimize_route, route_cost
-from routewise.reachability import describe_unreachable
-from routewise.routing import RoutingError
+from routewise.planning import optimize_session
+from routewise.route_session import DELIVER, RouteFullError
 from routewise.sample_data import SAMPLE_PLACES, SAMPLE_ROUTE_NAMES, SAMPLE_START_NAME, sample_location
+from routewise.ui import components as ui
+from routewise.ui import stop_list
 from routewise.ui_services import (
-    PRIORITY_BADGES,
-    STRAIGHT_LINE,
+    clear_undo,
     compute_route,
-    flash,
+    get_route,
     get_services,
-    lookup_address,
     md,
-    mobile_css,
+    notify,
+    offer_undo,
+    optimization_costs,
     retry_road_route,
-    road_matrix,
     road_route_retry_seconds,
-    route_points,
-    show_messages,
 )
 
-# =========================================================================== #
-# 1. Setup
-# =========================================================================== #
-GEOCODER, ROUTER, _ = get_services()
+_, ROUTER, _ = get_services()
 ss = st.session_state
-
-
-def find_index(stop_id: str) -> int | None:
-    for index, stop in enumerate(ss.stops):
-        if stop.id == stop_id:
-            return index
-    return None
+route = get_route()
+ss.setdefault("changing_start", False)
 
 
 # =========================================================================== #
-# 2. Callbacks (run before the page is redrawn)
+# Callbacks (run before the page is redrawn)
 # =========================================================================== #
-def find_location(text: str) -> Location | None:
-    try:
-        return lookup_address(text, GEOCODER, GEOCODER.name)
-    except GeocodingError as error:
-        flash("error", str(error))
-        return None
-
-
 def on_set_start():
-    location = find_location(ss.start_input)
+    location = stop_list.find_location(ss.start_input)
     if location:
-        ss.start = location
+        route.set_start(location)
         ss.start_input = ""
-        flash("success", f"Start set to {location.label} — {location.source_description}.")
+        ss.changing_start = False
+        notify("success", "Start set", f"{location.label} · {location.source_description}.")
+
+
+def on_change_start(show: bool):
+    ss.changing_start = show
 
 
 def on_add_stop():
-    if len(ss.stops) >= MAX_STOPS:
-        flash("warning", f"A route can have at most {MAX_STOPS} stops.")
+    location = stop_list.find_location(ss.new_stop_input)
+    if not location:
         return
-    location = find_location(ss.new_stop_input)
-    if location:
-        ss.stops.append(Stop(location=location, entry_number=ss.next_entry_number))
-        ss.next_entry_number += 1
-        ss.new_stop_input = ""
-        flash("success", f"Added stop {len(ss.stops)}: {location.label}.")
-
-
-def on_edit_stop(stop_id: str):
-    index = find_index(stop_id)
-    location = find_location(ss[f"edit_{stop_id}"])
-    if index is not None and location:
-        ss.stops[index].location = location
-        ss[f"edit_{stop_id}"] = location.address
-        flash("success", f"Stop {index + 1} updated to {location.label}.")
-
-
-def on_remove_stop(stop_id: str):
-    index = find_index(stop_id)
-    if index is not None:
-        removed = ss.stops.pop(index)
-        flash("info", f"Removed {removed.location.label}.")
-
-
-def on_move(stop_id: str, direction: int):
-    index = find_index(stop_id)
-    if index is not None:
-        stop_ops.move_stop(ss.stops, index, direction)
-
-
-def on_priority_change(stop_id: str):
-    value = ss[f"priority_{stop_id}"]
-    index = find_index(stop_id)
-    if index is not None and value in PRIORITIES:  # None = driver clicked the selected option again
-        ss.stops[index].priority = value
-
-
-def on_lock_change(stop_id: str):
-    index = find_index(stop_id)
-    if index is not None:
-        ss.stops[index].locked = ss[f"lock_{stop_id}"]
-
-
-def on_delivered_change(stop_id: str):
-    index = find_index(stop_id)
-    if index is not None:
-        ss.stops[index].delivered = ss[f"delivered_{stop_id}"]
-
-
-def on_mark_next_delivered():
-    index = stop_ops.next_stop_index(ss.stops)
-    if index is not None:
-        ss.stops[index].delivered = True
-        flash("success", f"Stop {index + 1} marked delivered.")
+    try:
+        route.add_stop(location)
+    except RouteFullError as error:
+        notify("warning", "Route is full", str(error))
+        return
+    ss.new_stop_input = ""
+    notify("success", f"Stop {len(route.stops)} added", f"{location.label} · {location.source_description}.")
 
 
 def on_optimize():
-    if ss.start is None:
-        flash("warning", "Set a starting location before optimizing.")
-        return
-    if len(ss.stops) < 2:
-        flash("info", "Add at least two stops to optimize.")
-        return
-    points = route_points(ss.start, ss.stops, return_to_start=False)
-    cost, basis = None, "straight-line distances (approximate, not road distances)"
-    if ROUTER.is_live:
-        try:
-            cost, basis = road_matrix(points, ROUTER), "driving times from OpenRouteService"
-        except RoutingError as error:
-            flash("warning", f"Couldn't get driving times ({error}). Optimized with straight-line distances instead.")
-    if cost is None:
-        cost = STRAIGHT_LINE.matrix(list(points))
-
-    stops, rts = ss.stops, ss.route_return_to_start
-    fixed = {i for i, s in enumerate(stops) if s.locked or s.delivered}
-    ranks = [PRIORITY_RANK[s.priority] for s in stops]
-    result = optimize_route(cost, ranks, fixed, rts)
-
-    if not result.drivable:
-        # Every order allowed by the priorities and locks needs a connection with no road.
-        names = ["Start"] + [f"Stop {i + 1} ({md(s.location.label)})" for i, s in enumerate(stops)]
-        detail = describe_unreachable(cost, names) or "Some connections have no road route."
-        delivered = {i for i, s in enumerate(stops) if s.delivered}
-        if has_drivable_order(cost, len(stops), delivered, rts):
-            hint = "A drivable order exists if you change priorities or unlock stops."
-        else:
-            hint = "No order of these stops can be driven" + (" (including the drive back to start)" if rts else "") + \
-                   ". Check the addresses listed, or remove the stop that can't be reached."
-        flash("error", f"Couldn't find a drivable route. {detail} {hint} Your stop order was not changed.")
-        return
-
-    before = route_cost(list(range(len(stops))), cost, rts)
-    ss.stops = [stops[i] for i in result.order]
-    rules = "Urgent and High stops go first; locked and delivered stops stayed in place."
-    if not math.isfinite(before):
-        flash("success", f"Route optimized using {basis}. Your previous order used a connection with no road route; "
-                         f"the new order avoids it. {result.description} {rules}")
-    elif result.cost < before - 1:
-        flash("success", f"Route optimized using {basis}. {result.description} {rules}")
+    cost, basis, warning = optimization_costs(route)
+    if warning:
+        notify("warning", "Driving times unavailable", warning)
+    outcome = optimize_session(route, cost, basis)
+    if outcome.changed and outcome.previous_order:
+        offer_undo(f"{outcome.title}.", "order", outcome.previous_order, detail=outcome.detail)
     else:
-        flash("info", f"No lower-cost order found using {basis}; the order may have changed to respect priorities. "
-                      f"{result.description} {rules}")
+        notify(outcome.level, outcome.title, outcome.detail)
 
 
 def on_reset_priorities():
-    stop_ops.reset_priorities(ss.stops)
-    flash("info", "All priorities reset to Normal.")
+    route.reset_priorities()
+    notify("info", "Priorities reset", "Every stop is Normal priority again.")
 
 
 def on_restore_entry_order():
-    stop_ops.restore_entry_order(ss.stops)
-    flash("info", "Stops are back in the order you entered them.")
-
-
-def on_load_sample():
-    ss.start = sample_location(SAMPLE_START_NAME)
-    ss.stops = [Stop(location=sample_location(name), entry_number=i + 1) for i, name in enumerate(SAMPLE_ROUTE_NAMES)]
-    ss.next_entry_number = len(ss.stops) + 1
-    flash("info", "Loaded a SAMPLE route of Buffalo landmarks (demo data, approximate locations).")
-
-
-def on_clear_all():
-    ss.stops = []
-    ss.next_entry_number = 1
-    flash("info", "All stops cleared.")
+    previous = route.order_ids()
+    route.restore_entry_order()
+    offer_undo("Stops are back in the order you entered them.", "order", previous)
 
 
 def on_return_toggle():
-    ss.route_return_to_start = ss.return_to_start_toggle
+    route.return_to_start = ss.return_to_start_toggle
+
+
+def on_load_sample():
+    route.load(sample_location(SAMPLE_START_NAME), [sample_location(name) for name in SAMPLE_ROUTE_NAMES])
+    ss.editing_stop = None
+    clear_undo()
+    notify("info", "Sample route loaded", "Buffalo landmarks with approximate locations (demo data).")
+
+
+def on_clear_route():
+    cleared = route.clear_stops()
+    ss.editing_stop = None
+    offer_undo(f"Route cleared: {len(cleared.stops)} stops removed. The start location was kept.", "clear", cleared)
+
+
+def on_start_deliveries():
+    if route.start_deliveries():
+        ss.editing_stop = None
+        ss.planner_view = "Stops"
+        clear_undo()  # keep the delivery screen focused
+
+
+def on_edit_route():
+    route.edit_route()
 
 
 # =========================================================================== #
-# 3. Layout
+# Pieces of the screen
 # =========================================================================== #
-mobile_css()
+def sample_tools(key_suffix: str):
+    st.button("Load sample route", key=f"load_sample_{key_suffix}", icon=":material/map:", on_click=on_load_sample,
+              help="10 Buffalo landmarks with approximate locations. Replaces the current route.")
 
-stops: list[Stop] = ss.stops
-start: Location | None = ss.start
-next_index = stop_ops.next_stop_index(stops)
-route = compute_route(start, stops, ss.route_return_to_start)
 
-# ---- Sidebar: demo tools --------------------------------------------------- #
+def empty_state():
+    with st.container(key="rwcard_welcome"):
+        st.markdown(
+            '<div class="rw-eyebrow">Welcome</div>'
+            '<p class="rw-state__title">Plan your first route</p>'
+            '<p class="rw-state__text">Set where you start, add up to 10 delivery addresses, and RouteWise puts them '
+            "in an efficient order. Then follow the next stop and tap Navigate.</p>",
+            unsafe_allow_html=True,
+        )
+        sample_tools("welcome")
+
+
+def setup_steps():
+    has_start, count = route.start is not None, len(route.stops)
+    done = [has_start, count >= 1, route.is_optimized or count == 1, False]
+    current = done.index(False)
+    labels = ["Set start", "Add stops", "Optimize", "Start deliveries"]
+    ui.step_indicator([(label, "done" if done[i] else "current" if i == current else "todo")
+                       for i, label in enumerate(labels)])
+
+
+def start_card():
+    with st.container(key="rwcard_start"):
+        ui.section_title("Start")
+        if route.start and not ss.changing_start:
+            with st.container(horizontal=True, vertical_alignment="top", gap="small", wrap=False):
+                st.markdown(
+                    f'<div class="rw-stop"><span class="rw-num rw-num--start" aria-label="Start">S</span>'
+                    f'<div class="rw-stop__body"><div class="rw-stop__title">{html.escape(route.start.label)}</div>'
+                    f'<div class="rw-stop__meta">{html.escape(route.start.address)} · '
+                    f"{html.escape(route.start.source_description)}</div></div></div>",
+                    unsafe_allow_html=True, width="stretch",
+                )
+                st.button("Change", key="change_start", icon=":material/edit_location_alt:",
+                          on_click=on_change_start, args=(True,))
+            return
+        with st.form("start_form", border=False):
+            st.text_input("Starting location", key="start_input",
+                          placeholder="Restaurant address, place name, or lat, lon")
+            with st.container(horizontal=True, gap="small"):
+                st.form_submit_button("Set start", type="primary", icon=":material/check:", on_click=on_set_start)
+                if route.start:
+                    st.form_submit_button("Cancel", on_click=on_change_start, args=(False,))
+
+
+def stops_card(result):
+    count = len(route.stops)
+    with st.container(key="rwcard_stops"):
+        with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+            ui.section_title("Stops", f"{count} of {MAX_STOPS}")
+            st.space("stretch")
+            st.button("Optimize route", key="optimize", icon=":material/auto_awesome:", type="primary",
+                      on_click=on_optimize, disabled=count < 2 or route.start is None,
+                      help="Urgent first, then High, then Normal, then the lowest-cost order within those rules. "
+                           "Locked and delivered stops stay in place. The result says which search method was used.")
+        if route.delivered_count:
+            st.caption(f"{route.delivered_count} of {count} delivered. Delivered stops stay in place when you optimize; "
+                       "open a stop's Edit panel to mark it pending.")
+        if not count:
+            st.caption("No stops yet. Add the first delivery address below.")
+        stop_list.planning_rows(route, result)
+
+        if route.is_full:
+            st.caption(f"This route has the maximum of {MAX_STOPS} stops. Remove one to add another.")
+        else:
+            with st.form("add_form", border=False):
+                st.text_input("Add a delivery address", key="new_stop_input",
+                              placeholder="e.g. 999 Broadway, Buffalo, NY  ·  or  42.89, -78.84")
+                st.form_submit_button("Add stop", icon=":material/add_location_alt:", on_click=on_add_stop,
+                                      type="secondary" if count else "primary")
+
+
+def route_tools():
+    ss.return_to_start_toggle = route.return_to_start  # the widget mirrors the route setting
+    with st.expander("Route options", icon=":material/tune:"):
+        st.toggle("Return to start at the end", key="return_to_start_toggle", on_change=on_return_toggle,
+                  help="Include the drive back to your start in the map, distance and optimization.")
+        with st.container(horizontal=True, gap="small"):
+            st.button("Reset priorities", key="reset_priorities", on_click=on_reset_priorities,
+                      disabled=not route.stops, help="Set every stop back to Normal.")
+            st.button("Restore entry order", key="restore_order", on_click=on_restore_entry_order,
+                      disabled=not route.stops, help="Put stops back in the order you added them (ignores locks).")
+        st.divider()
+        # The key follows the stop list, so the confirmation closes once the route is cleared or restored.
+        with st.popover("Clear route…", icon=":material/delete_sweep:", disabled=not route.stops,
+                        key=f"clear_popover_{len(route.stops)}_{route.next_entry_number}"):
+            st.markdown(f"Remove all **{len(route.stops)}** stops? Your start location stays.")
+            st.button("Clear route", key="confirm_clear", type="primary", on_click=on_clear_route)
+
+
+def start_deliveries_button():
+    with st.container(key="rw_start_deliveries"):
+        st.button("Start deliveries", key="start_deliveries", icon=":material/play_arrow:", type="primary",
+                  width="stretch", on_click=on_start_deliveries, disabled=not route.can_start_deliveries)
+    if not route.start:
+        st.caption("Set a starting location and add stops to begin.")
+    elif not route.stops:
+        st.caption("Add at least one stop to begin.")
+    elif len(route.stops) > 1 and not route.is_optimized:
+        st.caption("Tip: optimize first for an efficient order. You can still edit the route later.")
+
+
+def map_panel(result, next_index):
+    with st.container(key="rw_panel_map"):
+        if result:
+            trip = "for the current order" + (", including the drive back to start" if route.return_to_start else "")
+            ui.route_status(result, ROUTER.is_live, road_route_retry_seconds(route.start, route.stops, route.return_to_start),
+                            retry_road_route, trip)
+        fmap = build_map(route.start, route.stops, result, next_index)
+        # The map HTML is built by us; all text from drivers or lookup services is escaped in map_view.py.
+        st.iframe(fmap.get_root().render(), height=500)
+        line = ("solid line = road route" if result and result.is_road_route
+                else "dashed line = approximate preview, not roads")
+        st.caption(f"S = start · numbers = stop order (gray Normal, amber High, red Urgent) · ✓ delivered · "
+                   f"ringed pin = next stop · {line}")
+
+
+def next_stop_card(result):
+    index = route.next_index
+    stop = route.stops[index]
+    with st.container(key="rwcard_next"):
+        address = stop.address if stop.address != stop.location.label else stop.location.source_description
+        st.markdown(
+            f'<div class="rw-eyebrow">Next stop · {index + 1} of {len(route.stops)}</div>'
+            f'<div class="rw-hero__title">{html.escape(stop.location.label)}</div>'
+            f'<div class="rw-hero__address">{html.escape(address)}</div>',
+            unsafe_allow_html=True,
+        )
+        badges = ui.stop_badges(stop)
+        leg = ui.leg_text(leg_into(route, result, index), bool(result and result.is_road_route),
+                          "the start" if index == 0 else "the previous stop in the plan")
+        line = " · ".join(part for part in [badges, md(leg) if leg else ""] if part)
+        if line:
+            st.markdown(line)
+        with st.container(key="rw_navigate"):
+            st.link_button("Navigate", google_maps_link(stop.location), type="primary", icon=":material/navigation:",
+                           width="stretch", help="Opens Google Maps with directions from where you are.")
+        with st.container(key="rw_deliver"):
+            st.button("Mark delivered", key="mark_next_delivered", icon=":material/check:", width="stretch",
+                      on_click=stop_list.on_mark_delivered, args=(stop.id,))
+        remaining = [s.location for s in route.stops if not s.delivered]
+        links = [f"[Apple Maps]({apple_maps_link(stop.location)})", f"[Waze]({waze_link(stop.location)})"]
+        if len(remaining) > 1:
+            links.append(f"[All remaining stops in Google Maps]({google_maps_route_link(remaining)})")
+        st.caption("Also open in: " + " · ".join(links))
+        if stop.location.is_sample:
+            st.caption("Sample location: navigation apps look up the street address themselves.")
+
+
+def completion_card(summary):
+    with st.container(key="rwcard_done"):
+        totals = ""
+        if summary:
+            approx = "" if summary.is_road else "≈ "
+            totals = f"Planned route: {approx}{format_miles(summary.planned_distance_m)}"
+            if summary.planned_duration_s is not None:
+                totals += f" · {format_duration(summary.planned_duration_s)} driving"
+            if not summary.is_road:
+                totals += " (straight-line estimate)"
+        st.markdown(
+            '<div class="rw-eyebrow">Route complete</div>'
+            f'<p class="rw-state__title">All {len(route.stops)} stops delivered</p>'
+            f'<p class="rw-state__text">{html.escape(totals)}</p>',
+            unsafe_allow_html=True,
+        )
+        with st.container(horizontal=True, gap="small"):
+            st.button("Start a new route", key="new_route", icon=":material/add_road:", type="primary",
+                      on_click=on_clear_route, help="Clears the stops and keeps your start. You can undo this.")
+            st.button("Back to planning", key="back_to_planning", icon=":material/edit:", on_click=on_edit_route)
+
+
+def progress_card(summary):
+    with st.container(key="rwcard_progress"):
+        st.progress(route.delivered_count / len(route.stops),
+                    text=f"{route.delivered_count} of {len(route.stops)} delivered")
+        if summary:
+            ui.summary_metrics(summary, delivering=True)
+
+
+# =========================================================================== #
+# Layout
+# =========================================================================== #
 with st.sidebar:
-    st.divider()
-    st.header("Demo")
-    st.button("Load sample route", on_click=on_load_sample, width="stretch")
-    with st.popover("Clear all stops…", width="stretch"):
-        st.write("Remove every stop from this route?")
-        st.button("Yes, clear all", on_click=on_clear_all, type="primary")
-
+    st.markdown("**Demo data**")
+    sample_tools("sidebar")
     with st.expander("Sample addresses"):
         st.caption("In preview mode, type any of these names (or part of one). Locations are approximate.")
         for name, address, _, _ in SAMPLE_PLACES:
-            st.markdown(f"- **{name}** — {address}")
+            st.markdown(f"- **{md(name)}** · {md(address)}")
 
-# ---- Header ---------------------------------------------------------------- #
-st.title("🚚 RouteWise WNY")
-st.caption("Plan and run a delivery route with up to 10 stops.")
+mode = route.effective_mode
+result = compute_route(route.start, route.stops, route.return_to_start)
+summary = summarize(route, result)
 
-if not GEOCODER.is_live or not ROUTER.is_live:
-    parts = []
-    if not GEOCODER.is_live:
-        parts.append("addresses are matched against a small list of **sample** Buffalo-area places (approximate locations)")
-    if not ROUTER.is_live:
-        parts.append("distances are **straight lines** between stops, not driving directions, and no drive times are estimated")
-    st.info("**Preview mode:** " + "; ".join(parts) + ". Add an API key to use real services (see README).", icon="ℹ️")
+if mode == DELIVER:
+    status = "Route complete" if route.is_complete else f"Delivering · {route.delivered_count} of {len(route.stops)} done"
+else:
+    status = "Planning" + (f" · {len(route.stops)} stop{'s' if len(route.stops) != 1 else ''}" if route.stops else "")
+ui.page_header("Route planner", status)
+ui.show_notices()
 
-show_messages()
-
-# ---- Next stop card ---------------------------------------------------------- #
-with st.container(border=True):
-    delivered_count = sum(s.delivered for s in stops)
-    if not stops:
-        st.markdown("#### No stops yet")
-        st.caption("Set a start and add delivery addresses below, or load the sample route from the sidebar (☰ on phones).")
-    elif next_index is None:
-        st.markdown("#### 🎉 All stops delivered")
-    else:
-        next_stop = stops[next_index]
-        st.markdown(f"#### ➡️ Next: Stop {next_index + 1} — {md(next_stop.location.label)}")
-        st.caption(f"{md(next_stop.address)} · {PRIORITY_BADGES[next_stop.priority]} · {next_stop.location.source_description}")
-        with st.container(horizontal=True, gap="small"):
-            st.link_button("🧭 Navigate to next stop", google_maps_link(next_stop.location), type="primary")
-            st.button("✅ Mark delivered", on_click=on_mark_next_delivered)
-        remaining = [s.location for s in stops if not s.delivered]
-        links = [f"[Apple Maps]({apple_maps_link(next_stop.location)})", f"[Waze]({waze_link(next_stop.location)})"]
-        if len(remaining) > 1:
-            links.append(f"[All remaining stops in Google Maps]({google_maps_route_link(remaining)})")
-        st.caption("Other apps: " + " · ".join(links))
-    if stops:
-        st.progress(delivered_count / len(stops), text=f"{delivered_count} of {len(stops)} delivered · {len(stops) - delivered_count} pending")
-
-# ---- Route status + summary ------------------------------------------------ #
-if route:
-    trip = "for the current stop order" + (", including the drive back to start" if ss.route_return_to_start else "")
-    road_failed = ROUTER.is_live and not route.is_road_route
-    if route.is_road_route:
-        st.success(f"🛣️ **Road route** from OpenRouteService {trip}. The line follows roads; distance and time "
-                   "are driving estimates (no live traffic).")
-    elif road_failed:
-        reason = route.warnings[0] if route.warnings else "unknown error"
-        st.warning(f"📏 **Approximate preview.** The road route couldn't be loaded: {md(reason)}. The map shows "
-                   f"dashed straight lines {trip}. They don't follow roads, and the distance below is straight-line, "
-                   "not a driving estimate.")
-        wait = road_route_retry_seconds(start, stops, ss.route_return_to_start)
-        with st.container(horizontal=True, gap="small", vertical_alignment="center"):
-            st.button("🔄 Retry road route", on_click=retry_road_route)
-            st.caption(f"Retries automatically in about {wait} s, or as soon as the route changes.")
-    else:
-        st.caption(f"📏 **Approximate preview:** dashed straight lines {trip}. They don't follow roads. "
-                   "Add an OpenRouteService key to see the road route (see README).")
-
-    first_pending_leg = next_index if next_index is not None else len(route.legs)
-    remaining_legs = route.legs[first_pending_leg:]
-    remaining_m = sum(leg.distance_m for leg in remaining_legs)
-    with st.container(horizontal=True, gap="medium"):
-        if route.is_road_route:
-            st.metric("Total distance", format_miles(route.total_distance_m), help="Road distance from OpenRouteService.")
-            st.metric("Driving time", format_duration(route.total_duration_s), help="Estimated by OpenRouteService; excludes time spent at stops and live traffic.")
-            remaining_s = sum(leg.duration_s for leg in remaining_legs)
-            st.metric("Remaining", f"{format_miles(remaining_m)} · {format_duration(remaining_s)}")
+if mode == DELIVER:
+    with st.container(key="rw_modebar", horizontal=True, vertical_alignment="center", gap="small"):
+        ui.section_title("Deliveries", status.replace("Delivering · ", ""))
+        st.space("stretch")
+        st.button("Edit route", key="edit_route", icon=":material/edit:", on_click=on_edit_route,
+                  help="Back to planning. Stops, priorities and delivery status are kept.")
+    list_col, map_col = st.columns([1, 1], gap="medium")
+    with list_col:
+        if route.is_complete:
+            completion_card(summary)
         else:
-            st.metric("Straight-line distance", f"≈ {format_miles(route.total_distance_m)}", help="As the crow flies. Real driving distance is longer.")
-            st.metric("Remaining (straight line)", f"≈ {format_miles(remaining_m)}")
-            st.metric("Driving time", "—", help="Road route unavailable right now." if road_failed
-                      else "Needs a routing service. See README.")
-
-# ---- Map and stops --------------------------------------------------------- #
-map_col, list_col = st.columns([1, 1], gap="large")
-
-with map_col:
-    st.subheader("Map")
-    fmap = build_map(start, stops, route, next_index)
-    # The map HTML is built by us; all text from users or lookup services is escaped in map_view.py.
-    st.iframe(fmap.get_root().render(), height=460)
-    line_note = ("solid line = road route" if route and route.is_road_route
-                 else "dashed line = approximate preview (straight lines, not roads)")
-    st.caption(f"S = start · 🔵 Normal · 🟠 High · 🔴 Urgent · ⚪ ✓ delivered · yellow ring = next stop · {line_note}")
-
-with list_col:
-    # Start location
-    st.subheader("Start")
-    if start:
-        st.markdown(f"📍 **{md(start.label)}**")
-        st.caption(f"{md(start.address)} · {start.source_description}")
-    with st.form("start_form", border=False):
-        st.text_input(
-            "Starting location",
-            key="start_input",
-            placeholder="Restaurant address, place name, or lat, lon",
-            label_visibility="collapsed" if start else "visible",
-        )
-        st.form_submit_button("Change start" if start else "Set start", on_click=on_set_start)
-
-    # Route tools
-    st.subheader(f"Stops ({len(stops)}/{MAX_STOPS})")
-    with st.container(horizontal=True, gap="small"):
-        st.button("✨ Optimize route", on_click=on_optimize, type="primary", disabled=len(stops) < 2,
-                  help="Urgent first, then High, then Normal, then the lowest-cost order within those rules. Checks every allowed order when there are few enough; otherwise uses a fast heuristic that isn't guaranteed to be the shortest. Locked and delivered stops stay put.")
-        st.button("Reset priorities", on_click=on_reset_priorities, disabled=not stops)
-        st.button("Restore entry order", on_click=on_restore_entry_order, disabled=not stops,
-                  help="Put stops back in the order you added them (ignores locks).")
-    ss.return_to_start_toggle = ss.route_return_to_start  # widget mirrors the shared setting
-    st.toggle("Return to start at the end", key="return_to_start_toggle", on_change=on_return_toggle)
-
-    # One card per stop
-    for index, stop in enumerate(stops):
-        # Keep widgets in sync with the stop data (the stop is the source of truth).
-        ss[f"priority_{stop.id}"] = stop.priority
-        ss[f"lock_{stop.id}"] = stop.locked
-        ss[f"delivered_{stop.id}"] = stop.delivered
-        ss.setdefault(f"edit_{stop.id}", stop.address)
-
-        with st.container(border=True):
-            if stop.delivered:
-                status = "✅ Delivered"
-            elif index == next_index:
-                status = "➡️ **Next**"
-            else:
-                status = "⏳ Pending"
-            lock = " · 🔒 Locked" if stop.locked else ""
-            st.markdown(f"**{index + 1}. {md(stop.location.label)}**  \n{status} · {PRIORITY_BADGES[stop.priority]}{lock}")
-
-            details = [md(stop.address), stop.location.source_description]
-            if route and index < len(route.legs):
-                leg = route.legs[index]
-                if route.is_road_route:
-                    details.append(f"{format_miles(leg.distance_m)} · {format_duration(leg.duration_s)} from previous")
-                else:
-                    details.append(f"≈ {format_miles(leg.distance_m)} straight-line from previous")
-            st.caption(" · ".join(details))
-
-            with st.container(horizontal=True, gap="small", vertical_alignment="center"):
-                st.button("⬆️", key=f"up_{stop.id}", on_click=on_move, args=(stop.id, -1),
-                          disabled=stop_ops.move_target(stops, index, -1) is None, help="Move up")
-                st.button("⬇️", key=f"down_{stop.id}", on_click=on_move, args=(stop.id, 1),
-                          disabled=stop_ops.move_target(stops, index, 1) is None, help="Move down")
-                st.checkbox("Delivered", key=f"delivered_{stop.id}", on_change=on_delivered_change, args=(stop.id,))
-                st.checkbox("🔒 Lock", key=f"lock_{stop.id}", on_change=on_lock_change, args=(stop.id,),
-                            help="Keep this stop in its position when optimizing. Locked stops can't be moved with the arrows.")
-            st.segmented_control("Priority", PRIORITIES, key=f"priority_{stop.id}", on_change=on_priority_change,
-                                 args=(stop.id,), label_visibility="collapsed")
-
-            with st.expander("Edit or remove"):
-                with st.form(f"edit_form_{stop.id}", border=False):
-                    st.text_input("Address", key=f"edit_{stop.id}")
-                    with st.container(horizontal=True, gap="small"):
-                        st.form_submit_button("Save address", on_click=on_edit_stop, args=(stop.id,))
-                        st.form_submit_button("🗑️ Remove stop", on_click=on_remove_stop, args=(stop.id,))
-
-    # Add a stop
-    if len(stops) < MAX_STOPS:
-        with st.form("add_form", border=True):
-            st.text_input("Add a delivery address", key="new_stop_input",
-                          placeholder="e.g. 999 Broadway, Buffalo, NY  ·  or  42.89, -78.84")
-            st.form_submit_button("➕ Add stop", on_click=on_add_stop, type="primary")
-    else:
-        st.info(f"Maximum of {MAX_STOPS} stops reached. Remove one to add another.")
+            next_stop_card(result)
+        progress_card(summary)
+        ui.sync_view_switch()
+        ui.view_switch()
+        with st.container(key="rw_panel_list"):
+            ui.section_title("All stops")
+            stop_list.delivery_rows(route, result)
+    with map_col:
+        map_panel(result, route.next_index)
+else:
+    if route.start is None and not route.stops:
+        empty_state()
+    setup_steps()
+    list_col, map_col = st.columns([1, 1], gap="medium")
+    with list_col:
+        ui.sync_view_switch()
+        ui.view_switch()
+        with st.container(key="rw_panel_list"):
+            start_card()
+            stops_card(result)
+            route_tools()
+            start_deliveries_button()
+    with map_col:
+        if summary:
+            with st.container(key="rw_plan_summary"):
+                ui.summary_metrics(summary, delivering=False)
+        map_panel(result, route.next_index if route.delivered_count else None)

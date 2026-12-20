@@ -1,6 +1,8 @@
-"""Streamlit helpers shared by every page: services, cached lookups, session state.
+"""Streamlit helpers shared by every page: services, cached lookups, session state, notices.
 
-This is the only routewise module that imports Streamlit (besides the pages).
+Together with routewise/ui/, this is the only part of the routewise package
+that imports Streamlit. Route logic lives in plain modules (route_session.py,
+planning.py, delivery.py, optimizer.py, ...).
 """
 from __future__ import annotations
 
@@ -11,9 +13,8 @@ import streamlit as st
 from .config import load_settings
 from .geocoding import geocode, get_geocoder
 from .models import Location, Stop
+from .route_session import RouteSession
 from .routing import RecentFailures, RouteResult, RoutingError, StraightLineRouter, get_router, preview_route
-
-PRIORITY_BADGES = {"Normal": "🔵 Normal", "High": "🟠 High", "Urgent": "🔴 Urgent"}
 
 STRAIGHT_LINE = StraightLineRouter()
 
@@ -59,8 +60,25 @@ def route_points(start: Location, stops: list[Stop], return_to_start: bool) -> t
     return tuple((round(lat, 6), round(lon, 6)) for lat, lon in points)
 
 
+def optimization_costs(route: RouteSession) -> tuple[list[list[float]], str, str | None]:
+    """Cost matrix for the optimizer: (matrix, what it is, warning or None).
+
+    Road driving times when OpenRouteService is configured; straight-line
+    distances otherwise, or when the road request fails (with a warning).
+    """
+    _, router, _ = get_services()
+    points = route_points(route.start, route.stops, return_to_start=False)
+    if router.is_live:
+        try:
+            return road_matrix(points, router), "driving times from OpenRouteService", None
+        except RoutingError as error:
+            warning = f"Driving times unavailable ({error}). Optimized with straight-line distances instead."
+            return STRAIGHT_LINE.matrix(list(points)), "straight-line distances (approximate, not road distances)", warning
+    return STRAIGHT_LINE.matrix(list(points)), "straight-line distances (approximate, not road distances)", None
+
+
 def compute_route(start: Location | None, stops: list[Stop], return_to_start: bool) -> RouteResult | None:
-    """Route for the planner map, in the planner's current order.
+    """Route for the planner map, in the current order.
 
     - With OpenRouteService configured: the road route (geometry follows roads).
       Successful routes are cached by their exact coordinates, so changing the
@@ -102,54 +120,40 @@ def retry_road_route() -> None:
 # Session state
 # --------------------------------------------------------------------------- #
 def init_state() -> None:
-    """Values shared by all pages. They are not widget keys, so they survive page switches."""
+    """Values shared by all pages. They are not widget keys, so they survive page switches and reruns."""
     ss = st.session_state
-    ss.setdefault("stops", [])  # list[Stop] in delivery order
-    ss.setdefault("start", None)  # Location | None
-    ss.setdefault("next_entry_number", 1)
-    ss.setdefault("messages", [])  # (level, text) shown once at the top of the page
-    ss.setdefault("route_return_to_start", False)
+    ss.setdefault("route", RouteSession())  # the driver's route: the single source of truth
+    ss.setdefault("messages", [])  # notices shown once at the top of the next page run
+    ss.setdefault("undo", None)  # the last undoable action, see offer_undo()
+    ss.setdefault("editing_stop", None)  # id of the stop whose edit panel is open
+    ss.setdefault("planner_view", "Stops")  # Stops / Map switch on narrow screens
     ss.setdefault("road_route_failures", RecentFailures(retry_after_s=60))
 
 
-def flash(level: str, text: str) -> None:
-    st.session_state.messages.append((level, text))
+def get_route() -> RouteSession:
+    return st.session_state.route
 
 
-def show_messages() -> None:
-    for level, text in st.session_state.messages:
-        getattr(st, level)(text)
-    st.session_state.messages = []
+def notify(level: str, title: str, detail: str | None = None) -> None:
+    """Queue a short notice ("success" | "info" | "warning" | "error"). `detail` is optional plain text."""
+    st.session_state.messages.append({"level": level, "title": title, "detail": detail})
+
+
+def offer_undo(text: str, kind: str, payload, detail: str | None = None) -> None:
+    """Remember one undoable action and show it as a notice with an Undo button.
+
+    Kinds: "remove" (RemovedStop), "order" (stop ids), "clear" (ClearedStops), "delivered" (stop id).
+    `detail` is optional plain text shown under "Details".
+    """
+    st.session_state.undo = {"text": text, "kind": kind, "payload": payload, "detail": detail}
+
+
+def clear_undo() -> None:
+    st.session_state.undo = None
 
 
 def md(text: str) -> str:
     """Escape typed text so it can't be read as Markdown."""
-    for char in "\\`*_{}[]()#+-.!|<>$~":
+    for char in "\\`*_{}[]()#+-.!|<>$~:":
         text = text.replace(char, "\\" + char)
     return text
-
-
-def mobile_css() -> None:
-    st.html(
-        """
-        <style>
-          .block-container {padding-top: 2rem; padding-bottom: 3rem;}
-          @media (max-width: 640px) {
-            .block-container {padding-left: 0.75rem; padding-right: 0.75rem; padding-top: 1rem;}
-            h1 {font-size: 1.9rem !important;}
-          }
-        </style>
-        """
-    )
-
-
-def data_sources_sidebar() -> None:
-    geocoder, router, config_warnings = get_services()
-    with st.sidebar:
-        st.header("Data sources")
-        st.markdown(f"**Address lookup:** {geocoder.name}")
-        st.markdown(f"**Routing:** {router.name}")
-        if not router.is_live:
-            st.caption("Distances are straight lines between stops. No driving times are shown. See README to add a routing key.")
-        for warning in config_warnings:
-            st.warning(warning)

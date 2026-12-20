@@ -1,0 +1,185 @@
+"""Design tokens for RouteWise: colors, type sizes, corner radii.
+
+This is the ONE place to change the look of the app. Everything else is
+generated from these values:
+
+- `.streamlit/config.toml`  Streamlit's native light and dark themes
+                            (run `python -m routewise.theme` after editing;
+                            a test checks the file is up to date)
+- CSS custom properties     `--rw-*` variables used by routewise/ui/assets/app.css
+- map colors                pins and route line in routewise/map_view.py
+
+No Streamlit import here, so the tokens can be reused by another frontend.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Palette:
+    background: str  # page background
+    surface: str  # cards, sidebar
+    surface_alt: str  # inputs, subtle fills
+    text: str  # main text
+    text_muted: str  # secondary text (still readable, never tiny)
+    border: str
+    primary: str  # main actions, selected navigation, next stop
+    primary_hover: str
+    on_primary: str  # text on primary buttons
+    success: str
+    warning: str
+    error: str
+    # Status colors used by badges (Streamlit's named colors) in this theme
+    status_normal: str
+    status_high: str
+    status_urgent: str
+    status_delivered: str
+    status_locked: str
+
+
+LIGHT = Palette(
+    background="#F4F5F2",
+    surface="#FFFFFF",
+    surface_alt="#E9EEEB",
+    text="#202A30",
+    text_muted="#526168",
+    border="#CCD5D1",
+    primary="#176B63",
+    primary_hover="#12574F",
+    on_primary="#FFFFFF",
+    success="#24734D",
+    warning="#925B13",
+    error="#B83232",
+    status_normal="#526168",
+    status_high="#925B13",
+    status_urgent="#B83232",
+    status_delivered="#24734D",
+    status_locked="#55599E",
+)
+
+DARK = Palette(
+    background="#171D22",
+    surface="#222B30",
+    surface_alt="#2C373D",
+    text="#E7EDEB",
+    text_muted="#AAB8B7",
+    border="#435057",
+    primary="#69C4B1",
+    primary_hover="#86D3C3",
+    on_primary="#102923",
+    success="#70C694",
+    warning="#E8B65D",
+    error="#F08080",
+    status_normal="#AAB8B7",
+    status_high="#E8B65D",
+    status_urgent="#F08080",
+    status_delivered="#70C694",
+    status_locked="#A9ACEB",
+)
+
+# Map pins use one set of fills in both themes (white number on a solid color),
+# so a stop looks the same on the map and in the list in light and dark mode.
+PIN_COLORS = {
+    "Normal": "#46606B",
+    "High": "#9A5B0F",
+    "Urgent": "#B83232",
+    "delivered": "#7C8B86",
+    "start": "#202A30",
+    "next_ring": "#2FA391",
+}
+ROUTE_LINE = {"light": "#176B63", "dark": "#69C4B1"}
+
+# Typography: a system font stack (no download, excellent readability on every OS).
+FONT_STACK = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+BASE_FONT_SIZE_PX = 16
+HEADING_SIZES = ["1.75rem", "1.375rem", "1.1875rem", "1.0625rem", "0.9375rem", "0.875rem"]
+RADIUS = "6px"  # inputs, buttons, cards: moderately square
+RADIUS_SMALL = "4px"  # badges, number chips
+TOUCH_TARGET_PX = 44
+
+
+def _toml_section(name: str, values: dict) -> str:
+    lines = [f"[{name}]"]
+    for key, value in values.items():
+        if isinstance(value, str):
+            lines.append(f'{key} = "{value}"')
+        elif isinstance(value, bool):
+            lines.append(f"{key} = {'true' if value else 'false'}")
+        elif isinstance(value, list):
+            lines.append(f"{key} = [{', '.join(repr(v).replace(chr(39), chr(34)) for v in value)}]")
+        else:
+            lines.append(f"{key} = {value}")
+    return "\n".join(lines)
+
+
+def _streamlit_colors(p: Palette) -> dict:
+    return {
+        "primaryColor": p.primary,
+        "backgroundColor": p.background,
+        "secondaryBackgroundColor": p.surface_alt,
+        "textColor": p.text,
+        "borderColor": p.border,
+        "dataframeBorderColor": p.border,
+        "dataframeHeaderBackgroundColor": p.surface_alt,
+        "linkColor": p.primary,
+        "codeBackgroundColor": p.surface_alt,
+        # Named colors drive alerts and badges (:red-badge[...] etc.).
+        "redColor": p.error,
+        "orangeColor": p.status_high,
+        "yellowColor": p.warning,
+        "blueColor": p.primary,
+        "greenColor": p.success,
+        "violetColor": p.status_locked,
+        "grayColor": p.status_normal,
+    }
+
+
+def streamlit_config() -> str:
+    """Contents of .streamlit/config.toml (generated; edit the tokens above instead)."""
+    shared = {
+        "font": FONT_STACK,
+        "baseFontSize": BASE_FONT_SIZE_PX,
+        "headingFontSizes": HEADING_SIZES,
+        "headingFontWeights": [700, 650, 650, 600, 600, 600],
+        "baseRadius": RADIUS,
+        "buttonRadius": RADIUS,
+        "metricValueFontSize": "1.5rem",
+        "metricValueFontWeight": 650,
+        "showWidgetBorder": True,
+        "showSidebarBorder": True,
+    }
+    sections = [
+        "# GENERATED by `python -m routewise.theme` from routewise/theme.py. Edit the tokens there.",
+        _toml_section("theme", shared),
+        _toml_section("theme.light", _streamlit_colors(LIGHT)),
+        _toml_section("theme.light.sidebar", {"backgroundColor": LIGHT.surface, "secondaryBackgroundColor": LIGHT.surface_alt}),
+        _toml_section("theme.dark", _streamlit_colors(DARK)),
+        _toml_section("theme.dark.sidebar", {"backgroundColor": DARK.surface, "secondaryBackgroundColor": DARK.surface_alt}),
+        "# viewer: the ⋮ menu offers System / Light / Dark (hidden in 'minimal' mode).",
+        _toml_section("client", {"toolbarMode": "viewer"}),
+    ]
+    return "\n\n".join(sections) + "\n"
+
+
+def css_variables() -> str:
+    """`--rw-*` CSS custom properties for light (default) and dark mode."""
+
+    def block(selector: str, palette: Palette) -> str:
+        props = "".join(f"--rw-{name.replace('_', '-')}:{value};" for name, value in asdict(palette).items())
+        return f"{selector}{{{props}}}"
+
+    shared = (
+        f":root{{--rw-radius:{RADIUS};--rw-radius-sm:{RADIUS_SMALL};--rw-touch:{TOUCH_TARGET_PX}px;"
+        + "".join(f"--rw-pin-{k.replace('_', '-').lower()}:{v};" for k, v in PIN_COLORS.items())
+        + "}"
+    )
+    return shared + block(":root", LIGHT) + block(':root[data-rw-theme="dark"]', DARK)
+
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / ".streamlit" / "config.toml"
+
+if __name__ == "__main__":
+    CONFIG_PATH.write_text(streamlit_config(), encoding="utf-8")
+    print(f"Wrote {CONFIG_PATH}")

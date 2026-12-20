@@ -9,19 +9,17 @@ works on a phone screen as well as a desktop.
 
 ## Features
 
-- **Start location** plus up to 10 delivery addresses. You can add, edit, or remove them.
-- **Map** with numbered pins in delivery order. With an OpenRouteService key the line follows real roads; otherwise it's a dashed straight-line preview, labeled as such. The next stop has a yellow ring.
-- **Optimize route**: Urgent stops go first, then High, then Normal, then the lowest-cost order within those rules. The app tells you which search method it used and only calls the result the best order when it actually checked every allowed order (see [How the optimizer works](#how-the-optimizer-works)).
-- **Priority** for each stop: Normal / High / Urgent.
-- **Lock** a stop to keep it in its current position when you optimize.
-- **Reorder by hand** with ⬆️ / ⬇️ buttons. Locked stops don't move, and other stops hop over them.
-- **Reset priorities** sets every stop back to Normal. **Restore entry order** puts stops back in the order you added them.
-- **Delivered** checkbox on each stop, a progress bar, and a "Next stop" card with **Mark delivered**.
-- **Navigate to next stop** opens Google Maps (or Apple Maps / Waze). There's also a link that sends all remaining stops to Google Maps at once.
-- **Total distance and driving time** when a routing service is configured. In preview mode you see straight-line distances, clearly labeled.
-- Optional **Return to start at the end**.
-- **Research Lab** page: compare route algorithms on a sample scenario or your
-  own route without changing it (see [Research Lab](#research-lab)).
+- **One clear screen per job.** While *planning*, four steps guide you: set start → add stops → optimize → start deliveries. While *delivering*, the screen shows the next stop, a large **Navigate** button, **Mark delivered**, and your progress.
+- **Start location** plus up to 10 delivery addresses.
+- **Compact stop list.** Each stop shows its number, name, address and distance. **Edit** opens a panel to change the address, priority (Normal / High / Urgent), lock, delivered status and position, or to remove the stop.
+- **Map and list side by side** on desktop; a **Stops / Map** switch on phones. Pins are numbered in order, colored by priority, with a ring on the next stop and ✓ on delivered ones.
+- **Optimize route**: Urgent stops go first, then High, then Normal, then the lowest-cost order within those rules. The app says which search method it used and only calls the result the best order when it actually checked every allowed order (see [How the optimizer works](#how-the-optimizer-works)).
+- **Undo** for optimizing, removing a stop, marking a stop delivered and clearing the route.
+- **Route options**: return to start at the end, reset priorities, restore entry order, clear route (with a confirmation).
+- **Navigate** opens Google Maps (or Apple Maps / Waze). One link sends all remaining stops to Google Maps.
+- **Honest numbers.** Road distance and driving time only when a routing service provided them. In preview mode you see straight-line distances, clearly labeled, and no driving time.
+- **Light, dark or system appearance**, chosen in the header (see [Appearance](#appearance-light-and-dark)).
+- **Research Lab** page: compare route algorithms on a sample scenario or your own route without changing it (see [Research Lab](#research-lab)).
 
 ## Run it
 
@@ -41,9 +39,10 @@ streamlit run app.py
 Your browser opens at <http://localhost:8501>. To try the app on your phone,
 connect it to the same Wi-Fi and open the "Network URL" Streamlit prints.
 
-**Quick tour:** open the sidebar (☰ on phones) and click **Load sample route**.
-Then press **✨ Optimize route**, set a stop to Urgent, lock a stop, and
-mark a stop delivered.
+**Quick tour:** click **Load sample route** (on the welcome card, or in the
+sidebar under ☰). Open a stop's **Edit** panel to make it Urgent or lock it,
+press **Optimize route**, then **Start deliveries**, **Navigate** and
+**Mark delivered**.
 
 ### Run the tests
 
@@ -51,6 +50,92 @@ mark a stop delivered.
 pip install -r requirements-dev.txt
 pytest
 ```
+
+## Using the planner
+
+### Planning
+
+The step bar at the top shows where you are: **Set start**, **Add stops**,
+**Optimize**, **Start deliveries**. Optimizing is recommended but not
+required: you can start deliveries in any order you like.
+
+Each stop is one compact row. Press **Edit** to open its panel:
+
+| In the Edit panel | What it does |
+|---|---|
+| Address + **Save address** | Looks the address up again. If nothing matches, the stop keeps its old location and you see "Check this address". |
+| Priority | Normal / High / Urgent. Urgent stops go first when you optimize. |
+| Lock position | Keeps the stop at its current position when optimizing. |
+| Delivered | Marks the stop done (or pending again). |
+| Move up / Move down | Reorders by hand. Locked stops don't move; other stops hop over them. |
+| Remove stop | Removes it, with **Undo**. |
+| Done | Closes the panel. Only one panel is open at a time. |
+
+**Route options** (below the stop list) has *Return to start at the end*,
+*Reset priorities*, *Restore entry order*, and *Clear route…*, which asks for
+confirmation, keeps your start location, and can be undone.
+
+### Delivering
+
+**Start deliveries** switches to the delivery screen:
+
+- **Next stop** card: name, address, priority, the distance from the previous stop, a large **Navigate** button and **Mark delivered** (with Undo).
+- **Progress**: stops delivered, stops left, and what's left on the plan.
+- **All stops**: done stops are greyed with ✓. A stop's **More** menu marks it delivered out of order, or pending again.
+- When every stop is delivered, a **Route complete** card offers *Start a new route* or *Back to planning*.
+
+**Edit route** goes back to planning without losing anything: delivered
+stops stay delivered, priorities and locks stay, and delivered stops keep
+their positions when you optimize again. Press **Start deliveries** to carry on
+from the next pending stop.
+
+### Summary numbers
+
+| Number | Meaning |
+|---|---|
+| Stops left | Pending stops out of all stops |
+| Planned distance | The whole route in its current order, from the routing service. In preview mode: **Straight-line distance ≈**. |
+| Left on the plan | During deliveries: the legs that end at a stop not yet delivered (plus the drive back, if on). It assumes you follow the plan from the previous stop; the app doesn't know your live location. |
+| Driving time / Driving time left | Only with real road data. Otherwise: "No driving time without road data." |
+
+Stops delivered out of order are handled correctly: only legs *into* pending
+stops count (an earlier version counted every leg after the first pending
+stop, including legs into stops already delivered).
+
+## Appearance: light and dark
+
+Open **Appearance** in the page header and choose **Light**, **Dark** or
+**System** (follows your device). The same choice is in Streamlit's **⋮** menu
+under *Settings*; the two stay in sync.
+
+How it works:
+
+- The colors live in one place, [`routewise/theme.py`](routewise/theme.py).
+  `python -m routewise.theme` writes them to `.streamlit/config.toml` as
+  Streamlit's native light and dark themes, so every built-in widget
+  (buttons, inputs, tables, menus) is themed by Streamlit itself. A test
+  checks that the file matches the tokens.
+- RouteWise's own pieces (cards, stop rows, step bar, map pins and labels)
+  use CSS variables from the same tokens, switched by a small script that
+  follows Streamlit's active theme.
+- The map darkens its OpenStreetMap tiles with a filter in dark mode and
+  recolors its labels, controls and route line.
+
+**Honest limitations:**
+
+- The choice is remembered **per browser** (Streamlit stores it in the
+  browser's local storage), so it survives reloads, page changes and app
+  restarts, but not a different browser or device. It is also stored per
+  URL path, so it is shared between the two pages but not with another
+  address for the same app.
+- The in-app buttons work by operating Streamlit's own theme menu. If a
+  future Streamlit version changes that menu, the header shows a note and the
+  **⋮ → Settings** menu still works. Keep `toolbarMode` other than
+  `"minimal"` in the config, or the menu (and the choice) disappears.
+- Dark map tiles are inverted light tiles, so colors are approximate (water
+  and parks keep their hue, but shades differ from a purpose-made dark map).
+- On first load the page may flash the light theme for a moment before your
+  saved choice applies.
 
 ## Preview mode vs. live services
 
@@ -64,7 +149,7 @@ With no settings, the app runs in **preview mode** and says so at the top of the
 | Driving time | Not shown | Estimated driving time |
 | Optimizing | Based on straight-line distance | Based on real driving times; connections with no road are avoided |
 
-Each stop shows where its location came from, for example "Sample location
+Each stop's Edit panel shows where its location came from, for example "Sample location
 (approximate, demo only)" or "Matched by OpenRouteService". The app never says an
 address was verified. Check that a match looks right before driving.
 
@@ -103,7 +188,9 @@ and [When there's no road between two stops](#when-theres-no-road-between-two-st
 The planner map always draws the route for the **current stop order**,
 including the drive back to the start when "Return to start at the end" is on.
 What the line means depends on whether road data is available. The map shows
-a label in its corner, and a status message sits above the route summary.
+a label in its corner, and a short status line sits above the map: **Road
+route**, **Approximate preview**, or **Road route unavailable** (with the
+reason and a retry button under *Details and retry*).
 
 | Situation | Map line | Map label | Distance / time shown |
 |---|---|---|---|
@@ -125,7 +212,7 @@ How it stays current:
   route between some of these stops".
 - **Retry after a failure.** The app waits about 60 seconds before asking
   again for that same route, so every click doesn't wait on a broken
-  service. Press **🔄 Retry road route** to try right away. A *changed*
+  service. Press **Retry road route** (under *Details and retry*) to try right away. A *changed*
   route is always requested immediately.
 - **The key stays out of sight.** It's read only from the environment or `.env`
   and sent to OpenRouteService in a request header. It's never shown in the
@@ -133,7 +220,10 @@ How it stays current:
 
 Marking stops delivered doesn't change the line. The route still covers every
 stop in order, delivered ones included. The pins show which stops are done (grey ✓)
-and which one is next (yellow ring).
+and which one is next (teal ring).
+
+Map tiles come from OpenStreetMap (the free CARTO basemaps used earlier now
+require an API key).
 
 ### OpenStreetMap Nominatim (free address lookup, no key)
 
@@ -208,7 +298,10 @@ limited-access road. The app never turns such a pair into a number:
 
 ## Research Lab
 
-Open **🧪 Research Lab** in the sidebar to compare route algorithms side by side.
+Open **Research Lab** in the sidebar to compare route algorithms side by side.
+A summary at the top shows the shortest drivable result, the priority-aware result and how
+many priority rules the pure shortest route breaks. On phones the results table is replaced by
+one card per approach.
 Choose either the **built-in WNY sample scenario** or **your current route**.
 The sample scenario has 10 Buffalo-area stops: 2 Urgent, 3 High and 5 Normal.
 It works without any API key.
@@ -220,7 +313,8 @@ works when:
 - the comparison was run on your current route, and
 - your route hasn't changed since then.
 
-**↩️ Undo last Apply** puts the old order back.
+**Undo last Apply** puts the old order back. After an Apply, the results are kept for
+reference but can't be applied again until you run a new comparison.
 
 ### Approaches compared
 
@@ -293,12 +387,22 @@ there isn't one. The planner's optimizer uses the same code as its fallback.
 ## Project structure
 
 ```
-app.py                  Entry point: page setup and navigation between pages
+app.py                  Entry point: page setup, theme assets, navigation between pages
 app_pages/
-  planner.py            Route Planner page: layout, buttons, session state
+  planner.py            Route planner page: planning and delivery screens
   research_lab.py       Research Lab page: compare algorithms, apply a sequence
 routewise/
-  ui_services.py        Streamlit helpers shared by both pages (services, caching, state)
+  route_session.py      The driver's route and every operation on it (no Streamlit)
+  planning.py           Optimize a RouteSession and describe the outcome (no Streamlit)
+  delivery.py           Progress and "left on the plan" numbers (no Streamlit)
+  theme.py              Design tokens: colors, fonts, radii; writes .streamlit/config.toml
+  ui_services.py        Streamlit glue: cached services, session state, notices
+  ui/
+    styles.py           Loads the stylesheet and the theme script
+    components.py       Header, notices + Undo, badges, route status, summary, view switch
+    stop_list.py        Stop rows and the Edit panel
+    assets/app.css      RouteWise styles (uses only theme CSS variables)
+    assets/theme_bridge.js  Follows Streamlit's light/dark theme; Appearance buttons
   research/             Research Lab logic (no Streamlit)
     problem.py          RouteProblem: the shared input for every algorithm
     algorithms.py       Entry order, nearest next stop, priority-aware, exact (Held-Karp)
@@ -314,12 +418,15 @@ routewise/
   held_karp.py          Exact shortest order (Held-Karp), shared by optimizer and Lab
   stops.py              Move up/down, restore order, reset priorities, next stop
   navigation.py         Google Maps / Apple Maps / Waze links
-  map_view.py           Folium (Leaflet) map with numbered pins
+  map_view.py           Folium (Leaflet) map: numbered pins, light/dark styling
   formatting.py         Miles and minutes
   sample_data.py        Sample WNY landmarks for preview mode
-tests/                  pytest tests: logic, simulated OpenRouteService, and full-page AppTest flows
+docs/ARCHITECTURE.md    How the code is layered, and the path to a mobile app
+tests/                  pytest: logic, theme files, simulated OpenRouteService, full-page AppTest flows
 .env.example            Template for optional settings
 ```
+
+To change colors, edit `routewise/theme.py`, then run `python -m routewise.theme`.
 
 **Swapping services:** to add a geocoder or router (Google, Mapbox, OSRM…),
 write a class with the same `name`, `is_live` and `lookup()` (geocoder) or
@@ -337,8 +444,10 @@ write a class with the same `name`, `is_live` and `lookup()` (geocoder) or
 - With 9 or 10 stops of the same priority, the optimizer uses a heuristic and
   says so. Its result is usually good but not guaranteed to be the shortest.
 - Driving times from OpenRouteService don't include live traffic or time spent at each stop.
-- **Reordering uses ⬆️/⬇️ buttons, not drag and drop.** Drag and drop would need a
+- **Reordering uses Move up / Move down buttons, not drag and drop.** Drag and drop would need a
   third-party Streamlit component, and buttons are more reliable on phones.
+- **It's a web page, not a phone app**: no offline mode, no live GPS position, no
+  background notifications. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the path to a mobile app.
 - The "all remaining stops" Google Maps link includes at most 10 stops (a Google Maps URL limit).
 - One driver, one route at a time. No accounts, dispatch, or customer messaging.
 - The map needs an internet connection to load map tiles.
