@@ -1,37 +1,53 @@
 """The route-ordering approaches compared in the Research Lab.
 
-Every function takes a RouteProblem and returns an order: a list of stop
-indices, e.g. [2, 0, 1] means "visit stop 2, then stop 0, then stop 1".
+Every function takes a RouteProblem and returns an AlgorithmOutput: the order
+(a list of stop indices, e.g. [2, 0, 1] = "stop 2, then stop 0, then stop 1")
+plus a short note on how it was found.
 
 All of them treat `problem.fixed_positions` the same way: a stop at a fixed
 position (locked or already delivered) stays exactly where it is, and the
 algorithm only decides the order of the other ("free") stops.
+
+Connections with no road have cost inf (see reachability.py). Whether an
+order uses one is measured afterwards in compare.py, for every approach alike.
 """
 from __future__ import annotations
 
-from ..optimizer import optimize_order
+from dataclasses import dataclass
+
+from ..held_karp import held_karp
+from ..optimizer import optimize_route
 from .problem import RouteProblem
 
 
-def current_order(problem: RouteProblem) -> list[int]:
+@dataclass
+class AlgorithmOutput:
+    order: list[int]
+    method: str  # how the order was found, shown in the results table
+    guaranteed_best: bool = False  # proven lowest-cost for what this approach optimizes
+    failed: bool = False  # the approach found no order that meets its own rules without a missing road
+
+
+def current_order(problem: RouteProblem) -> AlgorithmOutput:
     """The route exactly as it is now (a reference point, not an algorithm)."""
-    return list(range(problem.n))
+    return AlgorithmOutput(list(range(problem.n)), "Reference (no search)")
 
 
-def entry_order(problem: RouteProblem) -> list[int]:
+def entry_order(problem: RouteProblem) -> AlgorithmOutput:
     """Stops in the order the driver typed them in."""
     order = list(range(problem.n))
     free_by_entry = sorted(problem.free_positions, key=lambda stop: problem.entry_numbers[stop])
     for position, stop in zip(problem.free_positions, free_by_entry):
         order[position] = stop
-    return order
+    return AlgorithmOutput(order, "Reference (no search)")
 
 
-def nearest_next_stop(problem: RouteProblem) -> list[int]:
+def nearest_next_stop(problem: RouteProblem) -> AlgorithmOutput:
     """Greedy: from wherever you are, drive to the closest stop you haven't visited.
 
     Fast and simple, but it can paint itself into a corner and leave a far-away
-    stop for last. It ignores priorities.
+    stop for last. It ignores priorities. A connection with no road is only
+    taken when no reachable stop is left, which then shows up as "not drivable".
     """
     cost = problem.distance_m
     remaining = set(problem.free_positions)
@@ -43,77 +59,36 @@ def nearest_next_stop(problem: RouteProblem) -> list[int]:
             remaining.remove(nearest)
             order[position] = nearest
         here = order[position] + 1
-    return order
+    return AlgorithmOutput(order, "Greedy (no guarantee)")
 
 
-def priority_aware(problem: RouteProblem) -> list[int]:
-    """RouteWise's own optimizer: Urgent, then High, then Normal; shortest within each group."""
-    return optimize_order(
-        problem.distance_m,
-        problem.priority_ranks,
-        problem.fixed_positions,
-        problem.return_to_start,
-    )
+def priority_aware(problem: RouteProblem) -> AlgorithmOutput:
+    """RouteWise's own optimizer: Urgent, then High, then Normal; lowest cost within those rules."""
+    result = optimize_route(problem.distance_m, problem.priority_ranks, problem.fixed_positions, problem.return_to_start)
+    method = {
+        "unchanged": "Nothing to reorder",
+        "exhaustive": f"Exhaustive: all {result.orders_checked:,} allowed orders checked" if result.orders_checked else "Exhaustive",
+        "heuristic": "Heuristic: nearest stop + swaps (not guaranteed shortest)",
+        "exact_fallback": "Exact search (Held-Karp), after the heuristic hit a missing road",
+    }[result.method]
+    if not result.drivable:
+        method = "No drivable order follows the priority and lock rules"
+    return AlgorithmOutput(result.order, method, result.guaranteed_best, failed=not result.drivable)
 
 
-def exact_shortest(problem: RouteProblem) -> list[int]:
-    """The shortest possible order, found with the Held-Karp algorithm.
+def exact_shortest(problem: RouteProblem) -> AlgorithmOutput:
+    """The shortest possible drivable order, found with the Held-Karp algorithm (see held_karp.py).
 
-    Ignores priorities: it ONLY minimizes distance.
-
-    Idea (dynamic programming): for every set of visited stops S and every stop
-    `last` in S, remember the cheapest way to start at the start, visit exactly
-    the stops in S, and end at `last`. Bigger sets are built from smaller ones,
-    so we never re-check the same partial route twice. Work grows like
-    n^2 * 2^n: about 100,000 steps for 10 stops, versus 3.6 million full orders
-    for brute force.
-
-    Fixed positions fit in naturally: after visiting k stops, the next stop
-    goes in position k, so position k only accepts its fixed stop (if any),
-    and fixed stops are never used anywhere else.
+    Ignores priorities: it ONLY minimizes distance. Fixed positions are kept.
+    If no drivable order exists, the current order is returned and will be
+    reported as not drivable.
     """
-    n, cost = problem.n, problem.distance_m
-    if n == 0:
-        return []
     fixed = problem.fixed_positions  # in the current order, stop i sits at position i
 
     def allowed(stop: int, position: int) -> bool:
-        if position in fixed:
-            return stop == position
-        return stop not in fixed
+        return stop == position if position in fixed else stop not in fixed
 
-    # best[(visited_set, last)] = (cost so far, previous stop). Sets are bitmasks.
-    best: dict[tuple[int, int], tuple[float, int | None]] = {}
-    for stop in range(n):
-        if allowed(stop, 0):
-            best[(1 << stop, stop)] = (cost[0][stop + 1], None)
-
-    layer = list(best)  # states with 1 stop visited
-    for position in range(1, n):
-        next_layer = {}
-        for visited, last in layer:
-            so_far = best[(visited, last)][0]
-            for stop in range(n):
-                if visited & (1 << stop) or not allowed(stop, position):
-                    continue
-                key = (visited | (1 << stop), stop)
-                candidate = so_far + cost[last + 1][stop + 1]
-                if key not in next_layer or candidate < next_layer[key][0] - 1e-9:
-                    next_layer[key] = (candidate, last)
-        best.update(next_layer)
-        layer = list(next_layer)
-
-    # Pick the best final stop (adding the drive home if needed), then walk back.
-    def finish_cost(state):
-        total = best[state][0]
-        return total + cost[state[1] + 1][0] if problem.return_to_start else total
-
-    state = min(layer, key=lambda s: (finish_cost(s), s[1]))
-    order = []
-    visited, last = state
-    while last is not None:
-        order.append(last)
-        previous = best[(visited, last)][1]
-        visited &= ~(1 << last)
-        last = previous
-    return order[::-1]
+    found = held_karp(problem.distance_m, problem.n, allowed, problem.return_to_start)
+    if found is None:
+        return AlgorithmOutput(list(range(problem.n)), "Exact (Held-Karp): no drivable order exists", True, failed=True)
+    return AlgorithmOutput(found[0], "Exact (Held-Karp): guaranteed shortest", True)

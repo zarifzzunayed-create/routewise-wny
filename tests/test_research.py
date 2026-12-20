@@ -44,7 +44,7 @@ def test_exact_matches_brute_force():
         for fixed in [(), (0,), (2, 5)]:
             for rts in (False, True):
                 problem = make_problem(7, seed, fixed, return_to_start=rts)
-                order = algorithms.exact_shortest(problem)
+                order = algorithms.exact_shortest(problem).order
                 assert sorted(order) == list(range(7))
                 assert all(order[p] == p for p in fixed)
                 assert abs(route_cost(order, problem.distance_m, rts) - brute_force(problem)) < 1e-9
@@ -71,13 +71,13 @@ def test_entry_order_with_fixed_stop():
         distance_m=random_matrix(3, 0), priority_ranks=[2, 2, 2],
         entry_numbers=[3, 2, 1], fixed_positions=frozenset({0}),
     )
-    assert algorithms.entry_order(problem) == [0, 2, 1]  # entry #3 stays first, then #1, #2
+    assert algorithms.entry_order(problem).order == [0, 2, 1]  # entry #3 stays first, then #1, #2
 
 
 def test_nearest_next_stop_on_a_line():
     xs = [0, 5, 1, 3]  # start at 0, stops at 5, 1, 3
     problem = RouteProblem([[abs(a - b) for b in xs] for a in xs], [2, 2, 2], [1, 2, 3])
-    assert algorithms.nearest_next_stop(problem) == [1, 2, 0]
+    assert algorithms.nearest_next_stop(problem).order == [1, 2, 0]
 
 
 def test_priority_violations():

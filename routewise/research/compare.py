@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ..models import PRIORITY_RANK, Stop
+from ..reachability import is_reachable, unreachable_legs
 from . import algorithms
 from .metrics import priority_violations, route_total, timed
 from .problem import RouteProblem
@@ -15,7 +16,7 @@ class Approach:
     key: str
     name: str
     summary: str
-    function: Callable[[RouteProblem], list[int]]
+    function: Callable[[RouteProblem], algorithms.AlgorithmOutput]
     honors_priorities: bool
 
 
@@ -24,7 +25,7 @@ APPROACHES = [
              algorithms.entry_order, False),
     Approach("nearest", "Nearest next stop", "Always drive to the closest unvisited stop. Ignores priorities.",
              algorithms.nearest_next_stop, False),
-    Approach("priority", "RouteWise priority-aware", "Urgent, then High, then Normal; shortest order within each group.",
+    Approach("priority", "RouteWise priority-aware", "Urgent, then High, then Normal; lowest distance within those rules (exhaustive for smaller cases, heuristic for larger ones).",
              algorithms.priority_aware, True),
     Approach("exact", "Exact shortest distance", "Shortest possible total distance (Held-Karp). Optimizes distance only and may ignore priorities.",
              algorithms.exact_shortest, False),
@@ -38,11 +39,19 @@ CURRENT = Approach("current", "Your current order", "Your active route exactly a
 class ApproachResult:
     approach: Approach
     order: list[int]
-    distance_m: float
-    duration_s: float | None  # None when no real driving-time data is available
+    method: str  # how the order was found
+    guaranteed_best: bool  # proven lowest-cost for what the approach optimizes
+    distance_m: float | None  # None when the order uses a connection with no road
+    duration_s: float | None  # None when not drivable, or when no real driving-time data is available
     violations: int
     calc_ms: float
-    extra_vs_shortest_m: float = 0.0
+    missing_legs: list[tuple[int, int]]  # (from_point, to_point) legs with no road; point 0 = start
+    failed: bool = False  # the approach found no order meeting its rules; `order` is just a placeholder
+    extra_vs_shortest_m: float | None = None  # None when not drivable or nothing to compare with
+
+    @property
+    def drivable(self) -> bool:
+        return not self.missing_legs and not self.failed
 
 
 def build_problem(
@@ -76,18 +85,32 @@ def run_comparison(
     approaches = ([CURRENT] if include_current else []) + APPROACHES
     results = []
     for approach in approaches:
-        order, calc_ms = timed(approach.function, problem)
+        output, calc_ms = timed(approach.function, problem)
+        order = output.order
+        missing = unreachable_legs(order, problem.distance_m, problem.return_to_start)
+        if duration_s:
+            missing = sorted(set(missing) | set(unreachable_legs(order, duration_s, problem.return_to_start)))
+        # Never report a total that includes a connection with no road.
+        distance = route_total(order, problem.distance_m, problem.return_to_start)
+        duration = route_total(order, duration_s, problem.return_to_start) if duration_s else None
         results.append(
             ApproachResult(
                 approach=approach,
                 order=order,
-                distance_m=route_total(order, problem.distance_m, problem.return_to_start),
-                duration_s=route_total(order, duration_s, problem.return_to_start) if duration_s else None,
+                method=output.method,
+                guaranteed_best=output.guaranteed_best,
+                distance_m=distance if not (missing or output.failed) and is_reachable(distance) else None,
+                duration_s=duration if not (missing or output.failed) and is_reachable(duration) else None,
                 violations=priority_violations(order, problem.priority_ranks, skip=set(delivered)),
                 calc_ms=calc_ms,
+                missing_legs=missing,
+                failed=output.failed,
             )
         )
-    shortest = min(r.distance_m for r in results)
-    for r in results:
-        r.extra_vs_shortest_m = r.distance_m - shortest
+    drivable = [r.distance_m for r in results if r.distance_m is not None]
+    if drivable:
+        shortest = min(drivable)
+        for r in results:
+            if r.distance_m is not None:
+                r.extra_vs_shortest_m = r.distance_m - shortest
     return results

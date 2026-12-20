@@ -10,8 +10,8 @@ works on a phone screen as well as a desktop.
 ## Features
 
 - **Start location** plus up to 10 delivery addresses. You can add, edit, or remove them.
-- **Map** with numbered pins in delivery order and a route line. The next stop has a yellow ring.
-- **Optimize route**: Urgent stops go first, then High, then Normal. Within each group, the app finds the shortest order.
+- **Map** with numbered pins in delivery order. With an OpenRouteService key the line follows real roads; otherwise it's a dashed straight-line preview, labeled as such. The next stop has a yellow ring.
+- **Optimize route**: Urgent stops go first, then High, then Normal, then the lowest-cost order within those rules. The app tells you which search method it used and only calls the result the best order when it actually checked every allowed order (see [How the optimizer works](#how-the-optimizer-works)).
 - **Priority** for each stop: Normal / High / Urgent.
 - **Lock** a stop to keep it in its current position when you optimize.
 - **Reorder by hand** with ⬆️ / ⬇️ buttons. Locked stops don't move, and other stops hop over them.
@@ -62,7 +62,7 @@ With no settings, the app runs in **preview mode** and says so at the top of the
 | Route line | Dashed **straight lines** between stops, labeled "Approximate preview" | Solid line following roads (falls back to the labeled preview if a request fails) |
 | Distance | "Straight-line distance ≈ …" (real roads are longer) | Road distance |
 | Driving time | Not shown | Estimated driving time |
-| Optimizing | Based on straight-line distance | Based on real driving times |
+| Optimizing | Based on straight-line distance | Based on real driving times; connections with no road are avoided |
 
 Each stop shows where its location came from, for example "Sample location
 (approximate, demo only)" or "Matched by OpenRouteService". The app never says an
@@ -92,9 +92,11 @@ The free tier has daily limits (roughly 2,000 route requests, 500 time-matrix
 requests and 1,000 address lookups per day), which is plenty for one driver.
 The app caches results for an hour to save requests.
 
-If a routing request fails (network, limit reached, or an address too far from
-a road), the app shows a warning and falls back to straight lines. It does not
-quietly present those as road data. See [Planner map: road route or approximation](#planner-map-road-route-or-approximation).
+If a routing request fails (network, limit reached, an address too far from
+a road, or no road connection between two stops), the app shows a warning and
+falls back to the labeled straight-line preview. It does not quietly present
+those as road data. See [Planner map: road route or approximation](#planner-map-road-route-or-approximation)
+and [When there's no road between two stops](#when-theres-no-road-between-two-stops).
 
 ## Planner map: road route or approximation
 
@@ -118,8 +120,9 @@ How it stays current:
   answer (kept for up to an hour).
 - **No stale lines.** If a request fails, the map never reuses an older road
   line. It switches to the straight-line preview and explains why, for
-  example "OpenRouteService rejected the API key", "daily quota reached", or
-  "a location is too far from a drivable road".
+  example "OpenRouteService rejected the API key", "daily quota reached",
+  "a location is too far from a drivable road", or "found no drivable road
+  route between some of these stops".
 - **Retry after a failure.** The app waits about 60 seconds before asking
   again for that same route, so every click doesn't wait on a broken
   service. Press **🔄 Retry road route** to try right away. A *changed*
@@ -161,14 +164,47 @@ apps to identify themselves. Routing stays straight-line unless you also set `OR
 1. **Locked** stops and **delivered** stops stay exactly where they are.
 2. The other stops are grouped by priority. **Urgent** stops take the earliest
    open positions, then **High**, then **Normal**.
-3. Inside each group the app looks for the order with the lowest total travel
-   cost. For small cases it tries every order. For larger ones it starts with
-   "nearest stop next" and then improves that with swaps and reversals
-   (2-opt). The route starts at your start location and ends at the last stop,
-   unless "Return to start" is on.
+3. Within those rules the app looks for the order with the lowest total travel
+   cost: driving time with an OpenRouteService key, straight-line distance
+   without one. The route starts at your start location and ends at the last
+   stop, unless "Return to start" is on.
 
 Priority wins over distance. An Urgent stop across town goes first, even if
 that makes the whole route longer.
+
+**Which search method runs.** After you press Optimize, the message says which
+one was used:
+
+| Method | When | Is the result the best order? |
+|---|---|---|
+| **Exhaustive search** | The priorities and locks leave at most 40,320 possible orders (for example up to 8 stops of the same priority, or 10 stops split across priorities like 2 Urgent / 3 High / 5 Normal) | **Yes.** Every allowed order is checked, so it's the lowest-cost order under your rules (for the data used). |
+| **Heuristic search** | More orders than that (for example 9 or 10 stops that all have the same priority) | **Not guaranteed.** It starts with "nearest stop next", then keeps swapping stops and reversing stretches (2-opt) while that helps. Usually close to the best, but it may miss a shorter order. |
+| **Exact search (Held-Karp)** | Only when the heuristic's result would use a connection with no road | **Yes**, among drivable orders that follow your rules. |
+
+"Best" always means best *for the numbers the app has*: straight-line
+distances in preview mode and OpenRouteService estimates (no live traffic)
+with a key.
+
+### When there's no road between two stops
+
+OpenRouteService reports some pairs of points as unreachable by road, for
+example a pin on an island, inside a closed area, or on the wrong side of a
+limited-access road. The app never turns such a pair into a number:
+
+- The pair is marked as **unreachable** (internally `inf`, see
+  [`routewise/reachability.py`](routewise/reachability.py)). If either the
+  distance or the time for a pair is missing, the pair counts as unreachable.
+- **The optimizer avoids unreachable connections** whenever any order that
+  follows your priorities and locks can be driven.
+- **If no drivable order exists**, the stop order is left unchanged and an
+  error explains which stops have no road connection. It also says whether
+  changing priorities or unlocking stops would help, or whether no order
+  could work at all (then check the address, or remove that stop).
+- The **planner map** falls back to the labeled straight-line preview with the
+  reason when OpenRouteService can't find a road route for the current order.
+- The **Research Lab** shows "not drivable" instead of a distance or time for
+  any order that uses such a connection, marks those legs with ⛔, and
+  disables **Apply** for them.
 
 ## Research Lab
 
@@ -193,15 +229,22 @@ works when:
 | Your current order | The route as it is now (only when comparing your route) | n/a |
 | Original entry order | Stops in the order you typed them | No |
 | Nearest next stop | Greedy: always drive to the closest unvisited stop | No |
-| RouteWise priority-aware | The app's optimizer: Urgent → High → Normal, shortest within each group | **Yes** |
-| Exact shortest distance | The provably shortest order, found with the **Held-Karp** algorithm | No. It optimizes distance only |
+| RouteWise priority-aware | The app's optimizer: Urgent → High → Normal, lowest distance within those rules. Exhaustive search for smaller cases, heuristic for larger ones; the **Method** column says which ran | **Yes** |
+| Exact shortest distance | The provably shortest drivable order, found with the **Held-Karp** algorithm | No. It optimizes distance only |
+
+The **Method** column in the results table says how each order was found.
+Only an *exhaustive* or *exact* method guarantees the lowest cost for what that
+approach optimizes. *Greedy* (nearest next stop) and *heuristic* results may
+not be the shortest.
 
 **Held-Karp** is a dynamic-programming algorithm. For each set of visited
 stops and each possible last stop, it remembers the cheapest partial route,
 then builds bigger sets from smaller ones. That takes about n² × 2ⁿ steps:
 roughly 100,000 for 10 stops, compared with 3.6 million orders for brute force.
 It runs in a few milliseconds to tens of milliseconds in pure Python
-(see [`routewise/research/algorithms.py`](routewise/research/algorithms.py)).
+(see [`routewise/held_karp.py`](routewise/held_karp.py)). Connections with no
+road are skipped, so it either finds the shortest drivable order or proves
+there isn't one. The planner's optimizer uses the same code as its fallback.
 
 ### Fair comparison rules
 
@@ -218,12 +261,15 @@ It runs in a few milliseconds to tens of milliseconds in pure Python
 
 ### Measurements
 
-- **Distance:** total along the sequence. Without a routing key it's a
-  **straight-line approximation** and is labeled "≈ … straight-line", never
-  as driving distance.
+- **Distance:** total along the sequence. With `ORS_API_KEY` it's road
+  distance from OpenRouteService's matrix. Without a key it's a
+  **straight-line approximation**, shown with "≈" in a column called
+  "Straight-line distance (≈)", never as driving distance. An order that uses
+  a connection with no road shows **"not drivable"** instead of a number.
 - **Driving time:** only with real road data (`ORS_API_KEY`), summed from
   OpenRouteService's travel-time matrix. Otherwise "—".
-- **vs. shortest:** extra distance compared with the shortest result.
+- **vs. shortest:** extra distance compared with the shortest *drivable* result.
+- **Method:** how the order was found, and whether it's guaranteed best.
 - **Priority violations:** the number of stop pairs where a lower-priority stop
   comes before a higher-priority one (Normal before High/Urgent, or High before
   Urgent). Delivered stops aren't counted.
@@ -239,7 +285,10 @@ It runs in a few milliseconds to tens of milliseconds in pure Python
   from a locked stop sitting ahead of a more urgent one, which you chose.
 - Calc times are tiny at 10 stops and vary between computers and runs. Use them
   to compare approaches, not as benchmarks.
-- The map preview connects stops with straight lines, not road paths.
+- The Lab's map preview always connects stops with dashed straight lines and
+  is labeled that way, even with a key. Use the planner map to see the road route.
+- Road data comes from a single matrix request per comparison. If that request
+  fails, the Lab says so and compares straight-line distances instead.
 
 ## Project structure
 
@@ -260,13 +309,15 @@ routewise/
   config.py             Reads environment variables / .env
   geocoding.py          Address lookup: sample, OpenRouteService, Nominatim
   routing.py            Distances, times, route line: straight-line or OpenRouteService
-  optimizer.py          Stop ordering (priorities + locks + shortest route)
+  reachability.py       Marking and explaining connections with no road (inf)
+  optimizer.py          Stop ordering (priorities + locks; exhaustive or heuristic search)
+  held_karp.py          Exact shortest order (Held-Karp), shared by optimizer and Lab
   stops.py              Move up/down, restore order, reset priorities, next stop
   navigation.py         Google Maps / Apple Maps / Waze links
   map_view.py           Folium (Leaflet) map with numbered pins
   formatting.py         Miles and minutes
   sample_data.py        Sample WNY landmarks for preview mode
-tests/                  pytest tests for the non-UI logic
+tests/                  pytest tests: logic, simulated OpenRouteService, and full-page AppTest flows
 .env.example            Template for optional settings
 ```
 
@@ -282,6 +333,9 @@ write a class with the same `name`, `is_live` and `lookup()` (geocoder) or
 - **Sample mode only knows ~20 landmarks.** Other addresses need coordinates or a
   configured lookup service.
 - **Straight-line mode gives no driving time**, and its distances are shorter than real roads.
+  It also can't know about missing roads (rivers, closed areas): every pair counts as connected.
+- With 9 or 10 stops of the same priority, the optimizer uses a heuristic and
+  says so. Its result is usually good but not guaranteed to be the shortest.
 - Driving times from OpenRouteService don't include live traffic or time spent at each stop.
 - **Reordering uses ⬆️/⬇️ buttons, not drag and drop.** Drag and drop would need a
   third-party Streamlit component, and buttons are more reliable on phones.

@@ -15,6 +15,7 @@ import streamlit as st
 from routewise.formatting import format_duration, format_miles
 from routewise.map_view import build_map
 from routewise.models import Location, Stop
+from routewise.reachability import describe_unreachable
 from routewise.research.compare import build_problem, run_comparison
 from routewise.research.scenarios import SAMPLE_SCENARIO_NAME, sample_scenario
 from routewise.routing import RoutingError
@@ -55,7 +56,10 @@ def travel_data(start: Location, stops: list[Stop]):
     if ROUTER.is_live:
         try:
             distance, duration = road_distance_duration_matrix(points, ROUTER)
-            return distance, duration, True, []
+            names = ["Start"] + [f"Stop {i + 1} ({md(s.location.label)})" for i, s in enumerate(stops)]
+            gaps = describe_unreachable(distance, names)
+            notes = [f"{gaps} Orders that use those connections are marked **not drivable** and get no distance or time."] if gaps else []
+            return distance, duration, True, notes
         except RoutingError as error:
             warning = f"Road data unavailable ({error}). Using straight-line distances instead."
             return STRAIGHT_LINE.matrix(list(points)), None, False, [warning]
@@ -72,13 +76,28 @@ def format_ms(ms: float) -> str:
     return f"{ms:.2f} ms" if ms < 10 else f"{ms:,.0f} ms"
 
 
-def sequence_text(order: list[int], stops: list[Stop]) -> str:
-    parts = []
+def sequence_text(order: list[int], stops: list[Stop], missing_legs, return_to_start: bool) -> str:
+    """S → 1. stop → 2. stop ..., with ⛔ on any leg that has no road connection."""
+    missing = set(missing_legs)
+    text, previous_point = "**S**", 0
     for position, index in enumerate(order, start=1):
         stop = stops[index]
+        arrow = " ⛔→ " if (previous_point, index + 1) in missing else " → "
         marks = (" 🔒" if stop.locked else "") + (" ✓" if stop.delivered else "")
-        parts.append(f"**{position}.** {PRIORITY_ICONS[stop.priority]} {md(stop.location.label)}{marks}")
-    return " → ".join(parts)
+        text += f"{arrow}**{position}.** {PRIORITY_ICONS[stop.priority]} {md(stop.location.label)}{marks}"
+        previous_point = index + 1
+    if return_to_start and order:
+        text += (" ⛔→ " if (previous_point, 0) in missing else " → ") + "**S**"
+    return text
+
+
+def distance_text(result, prefix: str) -> str:
+    if result.failed:
+        return "no drivable order found"
+    if not result.drivable:
+        count = len(result.missing_legs)
+        return f"not drivable ({count} leg{'s' if count != 1 else ''} with no road)"
+    return prefix + format_miles(result.distance_m)
 
 
 # =========================================================================== #
@@ -119,6 +138,9 @@ def on_apply(approach_key: str):
         flash("warning", "Your route changed since this comparison was run. Run the comparison again before applying.")
         return
     result = next(r for r in lab["results"] if r.approach.key == approach_key)
+    if not result.drivable:
+        flash("warning", f"“{result.approach.name}” uses a connection with no road route, so it wasn't applied.")
+        return
     live_by_id = {s.id: s for s in ss.stops}
     ss.lab_undo = [s.id for s in ss.stops]
     ss.stops = [live_by_id[lab["stops"][i].id] for i in result.order]
@@ -215,27 +237,42 @@ st.info("**Exact shortest distance optimizes distance only.** It may visit Norma
 distance_label = "Road distance" if lab["is_road"] else "Straight-line distance (≈)"
 prefix = "" if lab["is_road"] else "≈ "
 results = lab["results"]
-shortest = min(r.distance_m for r in results)
+drivable_distances = [r.distance_m for r in results if r.distance_m is not None]
+shortest = min(drivable_distances) if drivable_distances else None
 rows = []
 for r in results:
-    if r.extra_vs_shortest_m < 1:
+    if r.extra_vs_shortest_m is None:
+        extra = "—"
+    elif r.extra_vs_shortest_m < 1:
         extra = "shortest"
     else:
-        percent = f" (+{r.extra_vs_shortest_m / shortest:.0%})" if shortest > 0 else ""
+        percent = f" (+{r.extra_vs_shortest_m / shortest:.0%})" if shortest else ""
         extra = f"+{format_miles(r.extra_vs_shortest_m)}{percent}"
+    if not r.drivable:
+        driving_time = "— (not drivable)"
+    elif r.duration_s is None:
+        driving_time = "— (needs road data)"
+    else:
+        driving_time = format_duration(r.duration_s)
     rows.append({
         "Approach": r.approach.name,
-        distance_label: prefix + format_miles(r.distance_m),
+        distance_label: distance_text(r, prefix),
         "vs. shortest": extra,
-        "Driving time": format_duration(r.duration_s) if r.duration_s is not None else "— (needs road data)",
+        "Driving time": driving_time,
         "Priority violations": r.violations,
+        "Method": r.method,
         "Calc time": format_ms(r.calc_ms),
     })
 st.dataframe(rows, hide_index=True, width="stretch")
+if not drivable_distances:
+    st.error("None of these orders can be driven: each one needs a connection that has no road route. "
+             "Check the addresses listed above, or remove the stop that can't be reached.")
 st.caption(
     "**Priority violations** = pairs where a lower-priority stop comes before a higher-priority one (Normal before "
-    "High/Urgent, or High before Urgent); delivered stops are not counted. **Calc time** = fastest of 3 runs on this "
-    "computer, excluding the time to fetch distance data."
+    "High/Urgent, or High before Urgent); delivered stops are not counted. **Method** says how each order was found: "
+    "only *exhaustive* and *exact* methods guarantee the lowest cost for what they optimize; a *heuristic* or *greedy* "
+    "result may not be the shortest. **Not drivable** = the order uses a connection with no road route, so no "
+    "distance or time is shown. **Calc time** = fastest of 3 runs on this computer, excluding the time to fetch distance data."
     + (" Includes the drive back to start." if lab["return_to_start"] else "")
 )
 
@@ -252,17 +289,21 @@ else:
     apply_block = None
 
 st.subheader("Stop sequences")
-st.caption("🔴 Urgent · 🟠 High · 🔵 Normal · 🔒 locked · ✓ delivered")
+st.caption("S = start · 🔴 Urgent · 🟠 High · 🔵 Normal · 🔒 locked · ✓ delivered · ⛔→ leg with no road connection")
 for r in results:
     with st.container(border=True):
         honors = " · honors priorities" if r.approach.honors_priorities else ""
-        st.markdown(f"**{r.approach.name}** — {prefix}{format_miles(r.distance_m)} · "
+        st.markdown(f"**{r.approach.name}** — {distance_text(r, prefix)} · "
                     f"{r.violations} priority violation{'s' if r.violations != 1 else ''}{honors}")
-        st.caption(r.approach.summary)
-        st.markdown(sequence_text(r.order, lab["stops"]))
+        st.caption(f"{r.approach.summary} Method: {r.method}.")
+        if r.failed:
+            st.caption("No order meets this approach's rules without a missing road, so no sequence is proposed. "
+                       "Showing the current order for reference:")
+        st.markdown(sequence_text(r.order, lab["stops"], r.missing_legs, lab["return_to_start"]))
         if r.approach.key != "current":
+            blocked = apply_block or (None if r.drivable else "This order uses a connection with no road route, so it can't be applied.")
             st.button("Apply this order to my route", key=f"apply_{r.approach.key}", on_click=on_apply,
-                      args=(r.approach.key,), disabled=apply_block is not None, help=apply_block)
+                      args=(r.approach.key,), disabled=blocked is not None, help=blocked)
 if apply_block:
     st.caption(apply_block)
 
@@ -277,4 +318,5 @@ if lab["return_to_start"]:
     points.append(lab["start"].coords)
 preview = STRAIGHT_LINE.route(points)
 st.iframe(build_map(lab["start"], ordered, preview, next_index=None).get_root().render(), height=420)
-st.caption("Dashed lines connect the stops in order; they are not a road path.")
+st.caption("Approximate preview: dashed straight lines connect the stops in order; they are not a road path."
+           + ("" if picked.drivable else " This order includes a leg with no road connection."))

@@ -7,6 +7,8 @@ How this file is organized:
 """
 from __future__ import annotations
 
+import math
+
 import streamlit as st
 
 from routewise import stops as stop_ops
@@ -15,7 +17,8 @@ from routewise.geocoding import GeocodingError
 from routewise.map_view import build_map
 from routewise.models import MAX_STOPS, PRIORITIES, PRIORITY_RANK, Location, Stop
 from routewise.navigation import apple_maps_link, google_maps_link, google_maps_route_link, waze_link
-from routewise.optimizer import optimize_order, route_cost
+from routewise.optimizer import has_drivable_order, optimize_route, route_cost
+from routewise.reachability import describe_unreachable
 from routewise.routing import RoutingError
 from routewise.sample_data import SAMPLE_PLACES, SAMPLE_ROUTE_NAMES, SAMPLE_START_NAME, sample_location
 from routewise.ui_services import (
@@ -144,18 +147,35 @@ def on_optimize():
     if cost is None:
         cost = STRAIGHT_LINE.matrix(list(points))
 
-    fixed = {i for i, s in enumerate(ss.stops) if s.locked or s.delivered}
-    ranks = [PRIORITY_RANK[s.priority] for s in ss.stops]
-    before = route_cost(list(range(len(ss.stops))), cost, ss.route_return_to_start)
-    order = optimize_order(cost, ranks, fixed, ss.route_return_to_start)
-    after = route_cost(order, cost, ss.route_return_to_start)
-    ss.stops = [ss.stops[i] for i in order]
+    stops, rts = ss.stops, ss.route_return_to_start
+    fixed = {i for i, s in enumerate(stops) if s.locked or s.delivered}
+    ranks = [PRIORITY_RANK[s.priority] for s in stops]
+    result = optimize_route(cost, ranks, fixed, rts)
 
-    note = "Urgent and High stops go first; locked and delivered stops stayed in place."
-    if after < before - 1:
-        flash("success", f"Route optimized using {basis}. {note}")
+    if not result.drivable:
+        # Every order allowed by the priorities and locks needs a connection with no road.
+        names = ["Start"] + [f"Stop {i + 1} ({md(s.location.label)})" for i, s in enumerate(stops)]
+        detail = describe_unreachable(cost, names) or "Some connections have no road route."
+        delivered = {i for i, s in enumerate(stops) if s.delivered}
+        if has_drivable_order(cost, len(stops), delivered, rts):
+            hint = "A drivable order exists if you change priorities or unlock stops."
+        else:
+            hint = "No order of these stops can be driven" + (" (including the drive back to start)" if rts else "") + \
+                   ". Check the addresses listed, or remove the stop that can't be reached."
+        flash("error", f"Couldn't find a drivable route. {detail} {hint} Your stop order was not changed.")
+        return
+
+    before = route_cost(list(range(len(stops))), cost, rts)
+    ss.stops = [stops[i] for i in result.order]
+    rules = "Urgent and High stops go first; locked and delivered stops stayed in place."
+    if not math.isfinite(before):
+        flash("success", f"Route optimized using {basis}. Your previous order used a connection with no road route; "
+                         f"the new order avoids it. {result.description} {rules}")
+    elif result.cost < before - 1:
+        flash("success", f"Route optimized using {basis}. {result.description} {rules}")
     else:
-        flash("info", f"No shorter order found using {basis}; the order may have changed to respect priorities. {note}")
+        flash("info", f"No lower-cost order found using {basis}; the order may have changed to respect priorities. "
+                      f"{result.description} {rules}")
 
 
 def on_reset_priorities():
@@ -312,7 +332,7 @@ with list_col:
     st.subheader(f"Stops ({len(stops)}/{MAX_STOPS})")
     with st.container(horizontal=True, gap="small"):
         st.button("✨ Optimize route", on_click=on_optimize, type="primary", disabled=len(stops) < 2,
-                  help="Urgent first, then High, then Normal; shortest order within each group. Locked and delivered stops stay put.")
+                  help="Urgent first, then High, then Normal, then the lowest-cost order within those rules. Checks every allowed order when there are few enough; otherwise uses a fast heuristic that isn't guaranteed to be the shortest. Locked and delivered stops stay put.")
         st.button("Reset priorities", on_click=on_reset_priorities, disabled=not stops)
         st.button("Restore entry order", on_click=on_restore_entry_order, disabled=not stops,
                   help="Put stops back in the order you added them (ignores locks).")

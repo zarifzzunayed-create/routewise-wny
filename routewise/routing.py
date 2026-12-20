@@ -7,7 +7,8 @@ Two interchangeable routers are included. Both work with plain (lat, lon) tuples
 - OpenRouteServiceRouter    real road routes, distances and driving times (needs ORS_API_KEY)
 
 Each router has:
-    matrix(points) -> cost[i][j]  travel cost between every pair of points (used by the optimizer)
+    matrix(points) -> cost[i][j]  travel cost between every pair of points (used by the optimizer);
+                                  inf = no road connection (see reachability.py)
     route(points)  -> RouteResult  legs + line geometry for points in visiting order
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field
 import requests
 
 from .config import Settings
+from .reachability import UNREACHABLE, is_reachable
 
 REQUEST_TIMEOUT_SECONDS = 15
 EARTH_RADIUS_M = 6_371_000
@@ -122,6 +124,8 @@ class OpenRouteServiceRouter:
             return "OpenRouteService rate limit or daily quota reached (HTTP 429)"
         if "routable point" in detail.lower():
             return "a location is too far from a drivable road for OpenRouteService to route it"
+        if "route could not be found" in detail.lower() or "unable to find a route" in detail.lower():
+            return "OpenRouteService found no drivable road route between some of these stops"
         if status >= 500:
             return f"OpenRouteService is having problems (HTTP {status})"
         return f"OpenRouteService returned HTTP {status}" + (f": {detail[:150]}" if detail else "")
@@ -133,20 +137,38 @@ class OpenRouteServiceRouter:
         )
 
     @staticmethod
-    def _clean(rows, what: str) -> list[list[float]]:
-        if not rows:
-            raise RoutingError(f"OpenRouteService returned no {what}")
-        # Unreachable pairs come back as null; treat them as very expensive.
-        return [[v if v is not None else 1e9 for v in row] for row in rows]
+    def _clean(rows, what: str, size: int) -> list[list[float]]:
+        """Check the matrix shape and mark pairs with no road route as UNREACHABLE (inf).
+
+        OpenRouteService returns null for a pair it can't connect by road. That
+        pair must never look like a real leg, so it becomes inf rather than a
+        large-but-finite placeholder that could be added into a total.
+        """
+        if not rows or len(rows) != size or any(not isinstance(row, list) or len(row) != size for row in rows):
+            raise RoutingError(f"OpenRouteService returned no usable {what}")
+        try:
+            return [[UNREACHABLE if v is None or v < 0 else float(v) for v in row] for row in rows]
+        except (TypeError, ValueError) as error:
+            raise RoutingError(f"OpenRouteService returned invalid {what}") from error
 
     def matrix(self, points: list[Point]) -> list[list[float]]:
-        """Driving time in seconds between every pair of points."""
-        return self._clean(self._matrix(points, "duration").get("durations"), "travel times")
+        """Driving time in seconds between every pair of points (inf = no road connection)."""
+        return self._clean(self._matrix(points, "duration").get("durations"), "travel times", len(points))
 
     def distance_and_duration_matrix(self, points: list[Point]):
-        """Road distance (meters) and driving time (seconds) between every pair of points."""
+        """Road distance (meters) and driving time (seconds) between every pair of points.
+
+        If either value is missing for a pair, the pair is unreachable in BOTH
+        matrices, so a leg is never drivable by distance but timeless (or vice versa).
+        """
         data = self._matrix(points, "distance,duration")
-        return self._clean(data.get("distances"), "distances"), self._clean(data.get("durations"), "travel times")
+        distances = self._clean(data.get("distances"), "distances", len(points))
+        durations = self._clean(data.get("durations"), "travel times", len(points))
+        for a, row in enumerate(distances):
+            for b in range(len(row)):
+                if not (is_reachable(distances[a][b]) and is_reachable(durations[a][b])):
+                    distances[a][b] = durations[a][b] = UNREACHABLE
+        return distances, durations
 
     def route(self, points: list[Point]) -> RouteResult:
         data = self._post(

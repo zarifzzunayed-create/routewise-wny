@@ -1,4 +1,6 @@
 """Checks the OpenRouteService code with fake responses (no network, no key needed)."""
+import math
+
 import pytest
 import requests
 
@@ -41,11 +43,11 @@ def test_route_error_raises_routing_error(monkeypatch):
         routing.OpenRouteServiceRouter("test-key").route([(42.88, -78.87), (42.90, -78.86)])
 
 
-def test_matrix_replaces_unreachable(monkeypatch):
+def test_matrix_marks_unreachable_as_infinite(monkeypatch):
     payload = {"durations": [[0, None], [60, 0]]}
     monkeypatch.setattr(routing.requests, "post", lambda *a, **k: FakeResponse(payload))
     matrix = routing.OpenRouteServiceRouter("test-key").matrix([(42.88, -78.87), (42.90, -78.86)])
-    assert matrix[0][1] == 1e9 and matrix[1][0] == 60
+    assert matrix[0][1] == math.inf and matrix[1][0] == 60
 
 
 def test_geocoder_parses_first_feature(monkeypatch):
